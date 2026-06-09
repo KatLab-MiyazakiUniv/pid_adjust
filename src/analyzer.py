@@ -66,6 +66,54 @@ def analyze_wave(time, speed, power, target):
         "hunting_cycles": hunting["cycles"]
     }
 
+def analyze_position(time, current_val, target):
+
+    current_val = np.array(current_val)
+
+    error = target - current_val
+
+    max_error = np.max(np.abs(error))
+
+    mean_error = np.mean(np.abs(error))
+
+    rmse = np.sqrt(
+        np.mean(error ** 2)
+    )
+
+    hunting = detect_hunting(
+        error,
+        max(1, np.std(error))
+    )
+
+    settling_time = None
+
+    tolerance = 3
+
+    for i in range(len(error)):
+        if np.all(np.abs(error[i:]) <= tolerance):
+            settling_time = float(time[i])
+            break
+
+    overshoot = 0
+
+    crossings = np.where(
+        np.sign(error[:-1]) != np.sign(error[1:])
+    )[0]
+
+    if len(crossings) > 0:
+        overshoot = np.max(
+            np.abs(error[crossings[0]:])
+        )
+
+    return {
+        "max_error": max_error,
+        "mean_error": mean_error,
+        "rmse": rmse,
+        "settling_time": settling_time,
+        "overshoot": overshoot,
+        "hunting_cycles": hunting["cycles"]
+    }
+
 def calculate_score(result, target):
     score = 100.0
 
@@ -131,11 +179,51 @@ def create_advice(result, target):
 
     return advice
 
-def analyze_csv(csv_data, target_val, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
+def suggest_position_gain(
+    result,
+    kp,
+    ki,
+    kd
+):
+    new_kp = kp
+    new_ki = ki
+    new_kd = kd
+
+    if result["mean_error"] > 3:
+        new_ki += 0.05
+
+    if (
+        result["settling_time"] is not None
+        and result["settling_time"] > 500
+    ):
+        new_kp *= 1.10
+
+    if result["hunting_cycles"] >= 5:
+        new_kd += 0.05
+        new_kp *= 0.95
+
+    if result["overshoot"] > 10:
+        new_kd += 0.05
+        new_kp *= 0.95
+
+    return (
+        round(new_kp, 2),
+        round(new_ki, 2),
+        round(new_kd, 2)
+    )
+
+def analyze_csv(csv_data, speed_target, position_target, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
     """CSVデータを解析して結果を返す"""
     df = pd.read_csv(csv_data)
     
-    required_cols = ["time", "leftSpeed", "rightSpeed", "leftPower", "rightPower"]
+    required_cols = [
+    "time",
+    "leftSpeed",
+    "rightSpeed",
+    "leftPower",
+    "rightPower",
+    "currentVal"
+]
     if not all(c in df.columns for c in required_cols):
         raise ValueError(f"必要列: {required_cols}")
     
@@ -144,7 +232,7 @@ def analyze_csv(csv_data, target_val, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
         df["time"].values,
         df["leftSpeed"].values,
         df["leftPower"].values,
-        target_val
+        speed_target
     )
     
     # 右モーター解析
@@ -152,20 +240,20 @@ def analyze_csv(csv_data, target_val, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
         df["time"].values,
         df["rightSpeed"].values,
         df["rightPower"].values,
-        target_val
+        speed_target
     )
     
-    left_score = calculate_score(left_result, target_val)
-    right_score = calculate_score(right_result, target_val)
+    left_score = calculate_score(left_result, speed_target)
+    right_score = calculate_score(right_result, speed_target)
     
     # ゲイン提案
-    lkp, lki, lkd = suggest_gain(left_result, kp_l, ki_l, kd_l, target_val)
-    rkp, rki, rkd = suggest_gain(right_result, kp_r, ki_r, kd_r, target_val)
+    lkp, lki, lkd = suggest_gain(left_result, kp_l, ki_l, kd_l, speed_target)
+    rkp, rki, rkd = suggest_gain(right_result, kp_r, ki_r, kd_r, speed_target)
     
     # 左右差分析
     left_avg = df["leftSpeed"].mean()
     right_avg = df["rightSpeed"].mean()
-    diff_ratio = abs(left_avg - right_avg) / target_val * 100
+    diff_ratio = abs(left_avg - right_avg) / speed_target * 100
     
     # 回帰直線
     diff = (df["leftSpeed"] - df["rightSpeed"]).values
@@ -176,10 +264,21 @@ def analyze_csv(csv_data, target_val, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
     ar_Den = ((time - regression_x_ave) ** 2).sum()
     regression_a = ar_Num / ar_Den if ar_Den != 0 else 0
     regression_b = regression_y_ave - regression_a * regression_x_ave
-    
+
+    if "currentVal" in df.columns:
+        position_result = analyze_position(
+            df["time"].values,
+            df["currentVal"].values,
+            position_target
+        )
+
+    print("position_result =", position_result)
+    print("position_result before return =", position_result)
+
     return {
         "timestamp": datetime.now().isoformat(),
-        "target_val": target_val,
+        "speed_target": speed_target,
+        "position_target": position_target,
         "kp_l": float(kp_l),
         "ki_l": float(ki_l),
         "kd_l": float(kd_l),
@@ -198,7 +297,7 @@ def analyze_csv(csv_data, target_val, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
             "suggested_kp": float(lkp),
             "suggested_ki": float(lki),
             "suggested_kd": float(lkd),
-            "advice": create_advice(left_result, target_val)
+            "advice": create_advice(left_result, speed_target)
         },
         "right_motor": {
             "score": float(right_score),
@@ -212,7 +311,7 @@ def analyze_csv(csv_data, target_val, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
             "suggested_kp": float(rkp),
             "suggested_ki": float(rki),
             "suggested_kd": float(rkd),
-            "advice": create_advice(right_result, target_val)
+            "advice": create_advice(right_result, speed_target)
         },
         "balance": {
             "left_avg_speed": float(left_avg),
@@ -220,5 +319,17 @@ def analyze_csv(csv_data, target_val, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
             "diff_ratio": float(diff_ratio),
             "regression_a": float(regression_a),
             "regression_b": float(regression_b)
+        },
+        "position": {
+            "max_error": float(position_result["max_error"]),
+            "mean_error": float(position_result["mean_error"]),
+            "rmse": float(position_result["rmse"]),
+            "settling_time":
+                float(position_result["settling_time"])
+                if position_result["settling_time"] is not None
+                else None,
+            "overshoot": float(position_result["overshoot"]),
+            "hunting_cycles":
+                int(position_result["hunting_cycles"])
         }
     }

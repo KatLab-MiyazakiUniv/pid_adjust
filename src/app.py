@@ -63,8 +63,8 @@ st.title("総合調整補助ツール")
 st.caption("PIDゲイン調整・速度応答解析・パワー解析・左右バランス調整・動画解析")
 
 # session_state の初期化
-if "target_val" not in st.session_state:
-    st.session_state["target_val"] = 500.0
+if "speed_target" not in st.session_state:
+    st.session_state["speed_target"] = 500.0
 if "kp_l" not in st.session_state:
     st.session_state["kp_l"] = 1.00
 if "ki_l" not in st.session_state:
@@ -79,6 +79,17 @@ if "kd_r" not in st.session_state:
     st.session_state["kd_r"] = 0.00
 if "loaded_run_key" not in st.session_state:
     st.session_state["loaded_run_key"] = None
+if "position_target" not in st.session_state:
+    st.session_state["position_target"] = 50.0
+
+if "kp_pos" not in st.session_state:
+    st.session_state["kp_pos"] = 1.00
+
+if "ki_pos" not in st.session_state:
+    st.session_state["ki_pos"] = 0.00
+
+if "kd_pos" not in st.session_state:
+    st.session_state["kd_pos"] = 0.00
 
 st.sidebar.header("データソース設定")
 data_source = st.sidebar.radio(
@@ -92,7 +103,7 @@ run_options = {}
 
 if data_source == "サーバーと同期（最新データ）":
     api_url = st.sidebar.text_input("APIサーバーURL", value=api_url)
-    if st.sidebar.button("🔄 サーバーからデータを再読込"):
+    if st.sidebar.button("サーバーからデータを再読込"):
         st.rerun()
 
     results = fetch_results(api_url)
@@ -103,7 +114,7 @@ if data_source == "サーバーと同期（最新データ）":
                 formatted_time = dt.strftime("%Y-%m-%d %H:%M:%S")
             except Exception:
                 formatted_time = r["timestamp"]
-            display_str = f"🕒 {formatted_time} (左スコア: {r['left_score']:.1f}, 右スコア: {r['right_score']:.1f})"
+            display_str = f"{formatted_time} (左スコア: {r['left_score']:.1f}, 右スコア: {r['right_score']:.1f})"
             run_options[display_str] = r
 
         if "selected_run_display" in st.session_state and st.session_state["selected_run_display"] in run_options:
@@ -119,7 +130,7 @@ if data_source == "サーバーと同期（最新データ）":
 
             if st.session_state["loaded_run_key"] != selected_key:
                 st.session_state["loaded_run_key"] = selected_key
-                st.session_state["target_val"] = float(selected_run["target_val"])
+                st.session_state["speed_target"] = float(selected_run["speed_target"])
                 st.session_state["kp_l"] = float(selected_run["kp_l"])
                 st.session_state["ki_l"] = float(selected_run["ki_l"])
                 st.session_state["kd_l"] = float(selected_run["kd_l"])
@@ -130,10 +141,16 @@ if data_source == "サーバーと同期（最新データ）":
 st.sidebar.markdown("---")
 st.sidebar.header("現在の制御パラメータ")
 
-target_val = st.sidebar.number_input(
-    "ターゲット値（目標スピード）",
-    key="target_val",
+speed_target = st.sidebar.number_input(
+    "速度目標値",
+    key="speed_target",
     step=50.0
+)
+
+position_target = st.sidebar.number_input(
+    "位置目標値",
+    key="position_target",
+    step=1.0
 )
 
 st.sidebar.markdown("---")
@@ -149,6 +166,31 @@ st.sidebar.subheader("右モーター")
 kp_r = st.sidebar.number_input("Kp (右)", key="kp_r", step=0.1, format="%.2f")
 ki_r = st.sidebar.number_input("Ki (右)", key="ki_r", step=0.05, format="%.2f")
 kd_r = st.sidebar.number_input("Kd (右)", key="kd_r", step=0.05, format="%.2f")
+
+st.sidebar.markdown("---")
+
+st.sidebar.subheader("位置PID")
+
+kp_pos = st.sidebar.number_input(
+    "Kp (位置)",
+    key="kp_pos",
+    step=0.1,
+    format="%.2f"
+)
+
+ki_pos = st.sidebar.number_input(
+    "Ki (位置)",
+    key="ki_pos",
+    step=0.05,
+    format="%.2f"
+)
+
+kd_pos = st.sidebar.number_input(
+    "Kd (位置)",
+    key="kd_pos",
+    step=0.05,
+    format="%.2f"
+)
 
 def analyze_wave(time, speed, power, target):
     # 入力が十分でない場合は解析しない
@@ -276,11 +318,109 @@ def create_advice(result, target):
 
     return advice
 
+def analyze_position(time, current_val, target):
+    current_val = np.array(current_val)
+
+    error = target - current_val
+
+    max_error = np.max(np.abs(error))
+    mean_error = np.mean(np.abs(error))
+
+    rmse = np.sqrt(
+        np.mean(error ** 2)
+    )
+
+    # ハンチング検出
+    hunting = detect_hunting(
+        error,
+        max(1, np.std(error))
+    )
+
+    # 収束時間
+    tolerance = max(3, target * 0.03)
+
+    settling_time = None
+
+    for i in range(len(error)):
+        remain = np.abs(error[i:])
+
+        if np.all(remain <= tolerance):
+            settling_time = float(time[i])
+            break
+
+    # オーバーシュート
+    overshoot = 0
+
+    crossed = np.where(
+        np.sign(error[:-1]) != np.sign(error[1:])
+    )[0]
+
+    if len(crossed) > 0:
+        idx = crossed[0]
+
+        overshoot = np.max(
+            np.abs(error[idx:])
+        )
+
+    return {
+        "max_error": max_error,
+        "mean_error": mean_error,
+        "rmse": rmse,
+        "settling_time": settling_time,
+        "hunting_cycles": hunting["cycles"],
+        "overshoot": overshoot
+    }
+
+def calculate_position_score(result):
+    score = 100.0
+
+    score -= result["rmse"] * 2
+    score -= result["max_error"] * 0.5
+    score -= result["hunting_cycles"] * 3
+
+    if result["settling_time"] is not None:
+        score -= result["settling_time"] * 0.01
+
+    return max(0, min(100, score))
+
+def suggest_position_gain(
+    result,
+    kp,
+    ki,
+    kd
+):
+    new_kp = kp
+    new_ki = ki
+    new_kd = kd
+
+    if result["mean_error"] > 3:
+        new_ki += 0.05
+
+    if result["settling_time"] is not None:
+        if result["settling_time"] > 500:
+            new_kp *= 1.10
+
+    if result["hunting_cycles"] >= 5:
+        new_kd += 0.05
+        new_kp *= 0.95
+
+    if result["overshoot"] > 10:
+        new_kd += 0.05
+        new_kp *= 0.95
+
+    return (
+        round(new_kp, 2),
+        round(new_ki, 2),
+        round(new_kd, 2)
+    )
+
+
 # タブを作成
-tab_csv, tab_video = st.tabs(["CSV解析", "PID調整"])
+tab_speed, tab_position = st.tabs(["速度PID調整", "位置PID調整"])
 
 # ========== タブ1: CSV解析 ==========
-with tab_csv:
+with tab_speed:
+
     df = None
     
     if data_source == "ローカルCSVファイルをアップロード":
@@ -336,18 +476,18 @@ with tab_csv:
             df["time"].values,
             df["leftSpeed"].values,
             df["leftPower"].values,
-            target_val
+            speed_target
         )
 
         right_result = analyze_wave(
             df["time"].values,
             df["rightSpeed"].values,
             df["rightPower"].values,
-            target_val
+            speed_target
         )
 
-        left_score = calculate_score(left_result, target_val)
-        right_score = calculate_score(right_result, target_val)
+        left_score = calculate_score(left_result, speed_target)
+        right_score = calculate_score(right_result, speed_target)
 
         st.header("評価スコア")
 
@@ -395,7 +535,7 @@ with tab_csv:
         left_avg = df["leftSpeed"].mean()
         right_avg = df["rightSpeed"].mean()
 
-        diff_ratio = abs(left_avg - right_avg) / target_val * 100
+        diff_ratio = abs(left_avg - right_avg) / speed_target * 100
 
         if diff_ratio > 5:
             if left_avg < right_avg:
@@ -450,7 +590,7 @@ with tab_csv:
             kp_l,
             ki_l,
             kd_l,
-            target_val
+            speed_target
         )
 
         rkp, rki, rkd = suggest_gain(
@@ -458,7 +598,7 @@ with tab_csv:
             kp_r,
             ki_r,
             kd_r,
-            target_val
+            speed_target
         )
 
         col1, col2 = st.columns(2)
@@ -468,7 +608,7 @@ with tab_csv:
             st.write(f"Kp: {lkp}")
             st.write(f"Ki: {lki}")
             st.write(f"Kd: {lkd}")
-            for a in create_advice(left_result, target_val):
+            for a in create_advice(left_result, speed_target):
                 st.write("- " + a)
 
         with col2:
@@ -476,7 +616,7 @@ with tab_csv:
             st.write(f"Kp: {rkp}")
             st.write(f"Ki: {rki}")
             st.write(f"Kd: {rkd}")
-            for a in create_advice(right_result, target_val):
+            for a in create_advice(right_result, speed_target):
                 st.write("- " + a)
 
         st.header("波形表示")
@@ -513,10 +653,10 @@ with tab_csv:
         )
 
         # ターゲット値の横線を追加
-        fig.add_hline(y=target_val, line_dash="dash", line_color="red",
+        fig.add_hline(y=speed_target, line_dash="dash", line_color="red",
                       row=1, col=1, annotation_text="Target", annotation_position="right")
         
-        fig.add_hline(y=target_val, line_dash="dash", line_color="red",
+        fig.add_hline(y=speed_target, line_dash="dash", line_color="red",
                       row=1, col=2, annotation_text="Target", annotation_position="right")
 
         st.plotly_chart(fig, use_container_width=True)
@@ -569,5 +709,137 @@ with tab_csv:
                 use_container_width=True
             )
 
-with tab_video:
-    st.header("位置PID調整")
+with tab_position:
+
+    st.header("位置PID解析")
+
+    if df is None:
+        st.info("CSVを読み込んでください")
+
+    elif "currentVal" not in df.columns:
+        st.error("currentVal列がありません")
+
+    else:
+
+        position_result = analyze_position(
+            df["time"].values,
+            df["currentVal"].values,
+            position_target
+        )
+
+        score = calculate_position_score(
+            position_result
+        )
+
+        st.metric(
+            "位置制御スコア",
+            f"{score:.1f}"
+        )
+
+        metrics = pd.DataFrame({
+            "項目":[
+                "最大偏差",
+                "平均偏差",
+                "RMSE",
+                "収束時間",
+                "ハンチング回数",
+                "オーバーシュート"
+            ],
+            "値":[
+                position_result["max_error"],
+                position_result["mean_error"],
+                position_result["rmse"],
+                position_result["settling_time"],
+                position_result["hunting_cycles"],
+                position_result["overshoot"]
+            ]
+        })
+
+        st.dataframe(
+            metrics,
+            use_container_width=True
+        )
+
+        st.subheader("位置波形")
+
+        fig_pos = go.Figure()
+
+        fig_pos.add_trace(
+            go.Scatter(
+                x=df["time"],
+                y=df["currentVal"],
+                name="Current Position"
+            )
+        )
+
+        fig_pos.add_hline(
+            y=position_target,
+            line_dash="dash",
+            line_color="red",
+            annotation_text="Target"
+        )
+
+        st.plotly_chart(
+            fig_pos,
+            use_container_width=True
+        )
+
+        st.subheader("位置誤差")
+
+        error = position_target - df["currentVal"]
+
+        fig_err = go.Figure()
+
+        fig_err.add_trace(
+            go.Scatter(
+                x=df["time"],
+                y=error,
+                name="Error"
+            )
+        )
+
+        fig_err.add_hline(
+            y=0,
+            line_dash="dash"
+        )
+
+        st.plotly_chart(
+            fig_err,
+            use_container_width=True
+        )
+
+        pkp, pki, pkd = suggest_position_gain(
+            position_result,
+            kp_pos,
+            ki_pos,
+            kd_pos
+        )
+
+        st.subheader("推奨ゲイン")
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric("Kp", pkp)
+        col2.metric("Ki", pki)
+        col3.metric("Kd", pkd)
+
+        advice = []
+
+        if position_result["mean_error"] > 3:
+            advice.append("定常偏差あり → Ki増加")
+
+        if position_result["settling_time"] is not None:
+            if position_result["settling_time"] > 500:
+                advice.append("収束が遅い → Kp増加")
+
+        if position_result["hunting_cycles"] >= 5:
+            advice.append("振動が多い → Kd増加")
+
+        if position_result["overshoot"] > 10:
+            advice.append("行き過ぎあり → Kd増加またはKp低減")
+
+        if not advice:
+            advice.append("位置制御は良好です")
+
+        for a in advice:
+            st.write("- " + a)

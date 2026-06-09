@@ -365,7 +365,8 @@ def generate_dashboard_html(results_list=None):
 @app.post("/analyze")
 async def analyze_data(
     file: UploadFile = File(...),
-    target_val: float = Form(500.0),
+    speed_target: float = Form(500.0),
+    position_target: float = Form(0.0),
     kp_l: float = Form(1.00),
     ki_l: float = Form(0.00),
     kd_l: float = Form(0.00),
@@ -380,7 +381,7 @@ async def analyze_data(
         contents = await file.read()
         csv_data = io.BytesIO(contents)
 
-        result = analyze_csv(csv_data, target_val, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r)
+        result = analyze_csv(csv_data, speed_target, position_target, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r)
 
         # タイムスタンプキーを生成（マイクロ秒を含めて衝突防止）
         timestamp_key = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -440,7 +441,8 @@ async def get_results():
                         {
                             "timestamp_key": timestamp_key,
                             "timestamp": data.get("timestamp", ""),
-                            "target_val": data.get("target_val", 500.0),
+                            "speed_target": data.get("speed_target", 500.0),
+                            "position_target": data.get("position_target", 0.0),
                             "left_score": data.get("left_motor", {}).get("score", 0.0),
                             "right_score": data.get("right_motor", {}).get(
                                 "score", 0.0
