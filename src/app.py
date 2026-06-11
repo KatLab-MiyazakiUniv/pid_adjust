@@ -4,19 +4,10 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import numpy as np
 import os
-import zipfile
-import shutil
 from datetime import datetime
 from scipy.signal import find_peaks
 import requests
 import io
-from analyzer import images_to_video, create_mock_runs
-
-# モックデータの初期化（ローカルモード用）
-try:
-    create_mock_runs()
-except Exception as e:
-    pass
 
 
 def fetch_results(api_url):
@@ -37,59 +28,6 @@ def fetch_result_csv(api_url, timestamp_key):
         pass
     return None
 
-def fetch_video_runs(api_url):
-    try:
-        response = requests.get(f"{api_url}/video/runs", timeout=3.0)
-        if response.status_code == 200:
-            return response.json()
-    except Exception:
-        pass
-    return []
-
-def generate_video_on_server(api_url, run_name, fps):
-    try:
-        response = requests.post(
-            f"{api_url}/video/runs/{run_name}/generate",
-            data={"fps": fps},
-            timeout=30.0
-        )
-        if response.status_code == 200:
-            return response.json()
-        else:
-            try:
-                err_detail = response.json().get("detail", "不明なエラー")
-            except:
-                err_detail = response.text
-            st.error(f"動画生成失敗: {err_detail}")
-    except Exception as e:
-        st.error(f"サーバー動画生成エラー: {e}")
-    return None
-
-def upload_zip_to_server(api_url, zip_file_bytes, run_name):
-    try:
-        files = {"file": ("images.zip", zip_file_bytes, "application/zip")}
-        data = {"run_name": run_name} if run_name else {}
-        response = requests.post(f"{api_url}/video/upload", files=files, data=data, timeout=30.0)
-        if response.status_code == 200:
-            return response.json()
-        else:
-            try:
-                err_detail = response.json().get("detail", "不明なエラー")
-            except:
-                err_detail = response.text
-            st.error(f"アップロード失敗: {err_detail}")
-    except Exception as e:
-        st.error(f"サーバーアップロードエラー: {e}")
-    return None
-
-def delete_run_on_server(api_url, run_name):
-    try:
-        response = requests.delete(f"{api_url}/video/runs/{run_name}", timeout=5.0)
-        if response.status_code == 200:
-            return response.json()
-    except Exception as e:
-        st.error(f"サーバー削除エラー: {e}")
-    return None
 
 
 def detect_hunting(speed, target):
@@ -125,8 +63,8 @@ st.title("総合調整補助ツール")
 st.caption("PIDゲイン調整・速度応答解析・パワー解析・左右バランス調整・動画解析")
 
 # session_state の初期化
-if "target_val" not in st.session_state:
-    st.session_state["target_val"] = 500.0
+if "speed_target" not in st.session_state:
+    st.session_state["speed_target"] = 500.0
 if "kp_l" not in st.session_state:
     st.session_state["kp_l"] = 1.00
 if "ki_l" not in st.session_state:
@@ -154,7 +92,7 @@ run_options = {}
 
 if data_source == "サーバーと同期（最新データ）":
     api_url = st.sidebar.text_input("APIサーバーURL", value=api_url)
-    if st.sidebar.button("🔄 サーバーからデータを再読込"):
+    if st.sidebar.button("サーバーからデータを再読込"):
         st.rerun()
 
     results = fetch_results(api_url)
@@ -165,7 +103,7 @@ if data_source == "サーバーと同期（最新データ）":
                 formatted_time = dt.strftime("%Y-%m-%d %H:%M:%S")
             except Exception:
                 formatted_time = r["timestamp"]
-            display_str = f"🕒 {formatted_time} (左スコア: {r['left_score']:.1f}, 右スコア: {r['right_score']:.1f})"
+            display_str = f"{formatted_time} (左スコア: {r['left_score']:.1f}, 右スコア: {r['right_score']:.1f})"
             run_options[display_str] = r
 
         if "selected_run_display" in st.session_state and st.session_state["selected_run_display"] in run_options:
@@ -181,7 +119,7 @@ if data_source == "サーバーと同期（最新データ）":
 
             if st.session_state["loaded_run_key"] != selected_key:
                 st.session_state["loaded_run_key"] = selected_key
-                st.session_state["target_val"] = float(selected_run["target_val"])
+                st.session_state["speed_target"] = float(selected_run["speed_target"])
                 st.session_state["kp_l"] = float(selected_run["kp_l"])
                 st.session_state["ki_l"] = float(selected_run["ki_l"])
                 st.session_state["kd_l"] = float(selected_run["kd_l"])
@@ -192,9 +130,9 @@ if data_source == "サーバーと同期（最新データ）":
 st.sidebar.markdown("---")
 st.sidebar.header("現在の制御パラメータ")
 
-target_val = st.sidebar.number_input(
-    "ターゲット値（目標スピード）",
-    key="target_val",
+speed_target = st.sidebar.number_input(
+    "速度目標値",
+    key="speed_target",
     step=50.0
 )
 
@@ -211,6 +149,7 @@ st.sidebar.subheader("右モーター")
 kp_r = st.sidebar.number_input("Kp (右)", key="kp_r", step=0.1, format="%.2f")
 ki_r = st.sidebar.number_input("Ki (右)", key="ki_r", step=0.05, format="%.2f")
 kd_r = st.sidebar.number_input("Kd (右)", key="kd_r", step=0.05, format="%.2f")
+
 
 def analyze_wave(time, speed, power, target):
     # 入力が十分でない場合は解析しない
@@ -338,11 +277,174 @@ def create_advice(result, target):
 
     return advice
 
+def analyze_position(time, current_val, target):
+    current_val = np.array(current_val)
+
+    error = target - current_val
+
+    max_error = np.max(np.abs(error))
+    mean_error = np.mean(np.abs(error))
+
+    rmse = np.sqrt(
+        np.mean(error ** 2)
+    )
+
+    # ハンチング検出
+    hunting = detect_hunting(
+        error,
+        max(1, np.std(error))
+    )
+
+    # 収束時間
+    tolerance = max(3, target * 0.03)
+
+    settling_time = None
+
+    for i in range(len(error)):
+        remain = np.abs(error[i:])
+
+        if np.all(remain <= tolerance):
+            settling_time = float(time[i])
+            break
+
+    # オーバーシュート
+    overshoot = 0
+
+    crossed = np.where(
+        np.sign(error[:-1]) != np.sign(error[1:])
+    )[0]
+
+    if len(crossed) > 0:
+        idx = crossed[0]
+
+        overshoot = np.max(
+            np.abs(error[idx:])
+        )
+
+    return {
+        "max_error": max_error,
+        "mean_error": mean_error,
+        "rmse": rmse,
+        "settling_time": settling_time,
+        "hunting_cycles": hunting["cycles"],
+        "overshoot": overshoot
+    }
+
+def split_position_sections(df):
+
+    columns = [
+        "target",
+        "kp",
+        "ki",
+        "kd"
+    ]
+
+    for col in columns:
+        if col not in df.columns:
+            df[col] = 0
+
+    df[columns] = df[columns].fillna(0)
+
+    mask = (
+        df["target"].ne(df["target"].shift())
+        | df["kp"].ne(df["kp"].shift())
+        | df["ki"].ne(df["ki"].shift())
+        | df["kd"].ne(df["kd"].shift())
+    )
+
+    df["section"] = mask.cumsum()
+
+    return [
+        sec
+        for _,
+        sec
+        in df.groupby("section")
+    ]
+
+def calculate_position_score(result):
+    score = 100.0
+
+    score -= result["rmse"] * 2
+    score -= result["max_error"] * 0.5
+    score -= result["hunting_cycles"] * 3
+
+    if result["settling_time"] is not None:
+        score -= result["settling_time"] * 0.01
+
+    return max(0, min(100, score))
+
+def suggest_position_gain(
+    result,
+    kp,
+    ki,
+    kd
+):
+    new_kp = kp
+    new_ki = ki
+    new_kd = kd
+
+    if result["mean_error"] > 3:
+        new_ki += 0.05
+
+    if result["settling_time"] is not None:
+        if result["settling_time"] > 500:
+            new_kp *= 1.10
+
+    if result["hunting_cycles"] >= 5:
+        new_kd += 0.05
+        new_kp *= 0.95
+
+    if result["overshoot"] > 10:
+        new_kd += 0.05
+        new_kp *= 0.95
+
+    return (
+        round(new_kp, 2),
+        round(new_ki, 2),
+        round(new_kd, 2)
+    )
+
+def create_position_advice(result):
+
+    advice = []
+
+    if result["mean_error"] > 3:
+        advice.append(
+            "平均誤差が大きいためKi増加を推奨"
+        )
+
+    if (
+        result["settling_time"] is not None
+        and result["settling_time"] > 500
+    ):
+        advice.append(
+            "収束が遅いためKp増加を推奨"
+        )
+
+    if result["hunting_cycles"] >= 5:
+        advice.append(
+            "ハンチングが発生しているためKd増加を推奨"
+        )
+
+    if result["overshoot"] > 10:
+        advice.append(
+            "オーバーシュートが大きいためKd増加またはKp減少を推奨"
+        )
+
+    if not advice:
+        advice.append(
+            "位置制御は良好です"
+        )
+
+    return advice
+
+
 # タブを作成
-tab_csv, tab_video = st.tabs(["CSV解析", "動画解析"])
+tab_speed, tab_position = st.tabs(["速度PID調整", "位置PID調整"])
 
 # ========== タブ1: CSV解析 ==========
-with tab_csv:
+with tab_speed:
+
     df = None
     
     if data_source == "ローカルCSVファイルをアップロード":
@@ -398,18 +500,18 @@ with tab_csv:
             df["time"].values,
             df["leftSpeed"].values,
             df["leftPower"].values,
-            target_val
+            speed_target
         )
 
         right_result = analyze_wave(
             df["time"].values,
             df["rightSpeed"].values,
             df["rightPower"].values,
-            target_val
+            speed_target
         )
 
-        left_score = calculate_score(left_result, target_val)
-        right_score = calculate_score(right_result, target_val)
+        left_score = calculate_score(left_result, speed_target)
+        right_score = calculate_score(right_result, speed_target)
 
         st.header("評価スコア")
 
@@ -457,7 +559,7 @@ with tab_csv:
         left_avg = df["leftSpeed"].mean()
         right_avg = df["rightSpeed"].mean()
 
-        diff_ratio = abs(left_avg - right_avg) / target_val * 100
+        diff_ratio = abs(left_avg - right_avg) / speed_target * 100
 
         if diff_ratio > 5:
             if left_avg < right_avg:
@@ -512,7 +614,7 @@ with tab_csv:
             kp_l,
             ki_l,
             kd_l,
-            target_val
+            speed_target
         )
 
         rkp, rki, rkd = suggest_gain(
@@ -520,7 +622,7 @@ with tab_csv:
             kp_r,
             ki_r,
             kd_r,
-            target_val
+            speed_target
         )
 
         col1, col2 = st.columns(2)
@@ -530,7 +632,7 @@ with tab_csv:
             st.write(f"Kp: {lkp}")
             st.write(f"Ki: {lki}")
             st.write(f"Kd: {lkd}")
-            for a in create_advice(left_result, target_val):
+            for a in create_advice(left_result, speed_target):
                 st.write("- " + a)
 
         with col2:
@@ -538,7 +640,7 @@ with tab_csv:
             st.write(f"Kp: {rkp}")
             st.write(f"Ki: {rki}")
             st.write(f"Kd: {rkd}")
-            for a in create_advice(right_result, target_val):
+            for a in create_advice(right_result, speed_target):
                 st.write("- " + a)
 
         st.header("波形表示")
@@ -575,10 +677,10 @@ with tab_csv:
         )
 
         # ターゲット値の横線を追加
-        fig.add_hline(y=target_val, line_dash="dash", line_color="red",
+        fig.add_hline(y=speed_target, line_dash="dash", line_color="red",
                       row=1, col=1, annotation_text="Target", annotation_position="right")
         
-        fig.add_hline(y=target_val, line_dash="dash", line_color="red",
+        fig.add_hline(y=speed_target, line_dash="dash", line_color="red",
                       row=1, col=2, annotation_text="Target", annotation_position="right")
 
         st.plotly_chart(fig, use_container_width=True)
@@ -631,214 +733,169 @@ with tab_csv:
                 use_container_width=True
             )
 
-with tab_video:
-    st.header("🎥 動画解析 (画像から動画の生成・再生・ダウンロード)")
-    st.caption("走行画像シーケンス（PNG/JPG）を結合して動画（MP4）を作成します。再生およびダウンロードが可能です。")
+with tab_position:
 
-    if data_source == "ローカルCSVファイルをアップロード":
-        st.subheader("📁 ローカルモード")
-        
-        # 1. 走行ディレクトリの選択
-        local_runs_dir = "image_runs"
-        available_local_runs = []
-        if os.path.exists(local_runs_dir):
-            available_local_runs = [d for d in os.listdir(local_runs_dir) if os.path.isdir(os.path.join(local_runs_dir, d))]
-        
-        col1, col2 = st.columns([1, 1])
-        
-        with col1:
-            st.write("### 走行フォルダの指定")
-            selected_local_run = st.selectbox(
-                "利用可能なローカル画像ディレクトリ",
-                options=available_local_runs,
-                help="image_runs ディレクトリ内のフォルダです。"
+    if df is None:
+        st.info("CSVを読み込んでください")
+        st.stop()
+
+    sections = split_position_sections(df)
+
+    tab_names = []
+
+    for idx, sec in enumerate(sections):
+
+        target = sec["target"].iloc[0]
+        kp = sec["kp"].iloc[0]
+
+        tab_names.append(
+            f"S{idx+1}"
+        )
+
+    section_tabs = st.tabs(tab_names)
+
+    for idx, sec in enumerate(sections):
+
+        with section_tabs[idx]:
+
+            target = sec["target"].iloc[0]
+
+            result = analyze_position(
+                sec["time"].values,
+                sec["currentVal"].values,
+                target
             )
-            
-            # 手動パス指定も許可する
-            default_path = ""
-            if selected_local_run:
-                default_path = os.path.abspath(os.path.join(local_runs_dir, selected_local_run))
-            
-            custom_path = st.text_input(
-                "または、画像フォルダの絶対パスを入力してください",
-                value=default_path,
-                help="画像（PNG/JPG/JPEG）が保存されているフォルダを指定してください。"
+
+            score = calculate_position_score(
+                result
             )
-            
-            # 画像ZIPアップロード機能（ローカル展開用）
-            st.markdown("---")
-            st.write("### 走行画像を新規追加 (ZIP)")
-            uploaded_zip = st.file_uploader(
-                "画像を含むZIPファイルをアップロードして展開",
-                type=["zip"],
-                key="local_zip_uploader"
+
+            kp = float(sec["kp"].iloc[0])
+            ki = float(sec["ki"].iloc[0])
+            kd = float(sec["kd"].iloc[0])
+
+            skp, ski, skd = suggest_position_gain(
+                result,
+                kp,
+                ki,
+                kd
             )
-            new_run_name = st.text_input("新しい走行名 (アルファベット・数字)", placeholder="run_new_experiment", key="local_run_name")
-            
-            if st.button("ZIPファイルをローカルに展開", use_container_width=True):
-                if uploaded_zip and new_run_name:
-                    target_dir = os.path.join(local_runs_dir, new_run_name)
-                    if os.path.exists(target_dir):
-                        shutil.rmtree(target_dir)
-                    os.makedirs(target_dir, exist_ok=True)
-                    
-                    try:
-                        with zipfile.ZipFile(uploaded_zip) as zip_ref:
-                            # 画像のみを展開
-                            extracted_count = 0
-                            for zip_info in zip_ref.infolist():
-                                if zip_info.is_dir():
-                                    continue
-                                filename = os.path.basename(zip_info.filename)
-                                if filename.lower().endswith(('.png', '.jpg', '.jpeg')):
-                                    with zip_ref.open(zip_info) as source, open(os.path.join(target_dir, filename), "wb") as target:
-                                        shutil.copyfileobj(source, target)
-                                        extracted_count += 1
-                                        
-                        if extracted_count > 0:
-                            st.success(f"ZIPファイルを展開しました。{extracted_count}枚の画像を {target_dir} に保存しました。")
-                            st.rerun()
-                        else:
-                            shutil.rmtree(target_dir)
-                            st.error("ZIPファイル内に画像ファイル (.png, .jpg, .jpeg) が見つかりませんでした。")
-                    except Exception as e:
-                        if os.path.exists(target_dir):
-                            shutil.rmtree(target_dir)
-                        st.error(f"ZIPファイルの処理エラー: {e}")
-                else:
-                    st.warning("ZIPファイルと新しい走行名を入力してください。")
-            
-        with col2:
-            st.write("### 動画生成と再生")
-            if custom_path and os.path.exists(custom_path) and os.path.isdir(custom_path):
-                img_exts = ('.png', '.jpg', '.jpeg', '.PNG', '.JPG', '.JPEG')
-                images = [f for f in os.listdir(custom_path) if f.lower().endswith(img_exts)]
-                st.info(f"📁 選択パス: `{custom_path}`\n\n📷 検出画像数: **{len(images)}** 枚")
-                
-                fps = st.slider("フレームレート (FPS)", min_value=1, max_value=60, value=10, step=1, key="local_fps")
-                video_path = os.path.join(custom_path, "video.mp4")
-                has_video = os.path.exists(video_path)
-                
-                generate_btn = st.button("🎬 動画を生成する", type="primary", use_container_width=True)
-                
-                if generate_btn:
-                    with st.spinner("動画を生成中..."):
-                        try:
-                            images_to_video(custom_path, video_path, fps=fps)
-                            st.success("動画の生成が完了しました！")
-                            has_video = True
-                        except Exception as e:
-                            st.error(f"動画の生成に失敗しました: {e}")
-                
-                if has_video:
-                    st.write("#### 🎥 生成された動画の再生")
-                    try:
-                        with open(video_path, "rb") as vf:
-                            video_bytes = vf.read()
-                        st.video(video_bytes)
-                        st.download_button(
-                            label="📥 動画をダウンロード",
-                            data=video_bytes,
-                            file_name="run_video.mp4",
-                            mime="video/mp4",
-                            use_container_width=True
-                        )
-                    except Exception as e:
-                        st.error(f"動画ファイルの読み込みエラー: {e}")
-            else:
-                st.warning("正しいディレクトリパスを指定してください。")
-                
-    else:  # "サーバーと同期（最新データ）"
-        st.subheader("🌐 サーバー同期モード")
-        
-        # 1. サーバーの走行ディレクトリ一覧を取得
-        server_runs = fetch_video_runs(api_url)
-        
-        col1, col2 = st.columns([1, 1])
-        
-        with col1:
-            st.write("### サーバー上の走行データ選択")
-            if not server_runs:
-                st.warning("サーバー上に画像データがありません。")
-            else:
-                run_names = [r["run_name"] for r in server_runs]
-                selected_run_name = st.selectbox(
-                    "走行データを選択してください",
-                    options=run_names,
-                    key="server_run_selectbox"
+
+            st.metric(
+                "スコア",
+                f"{score:.1f}"
+            )
+
+            st.info(
+                f"目標値: {target} | P={kp:.2f} I={ki:.2f} D={kd:.2f}"
+            )
+
+            st.subheader("推奨ゲイン")
+
+            c1, c2, c3 = st.columns(3)
+
+            c1.metric(
+                "Kp",
+                f"{skp:.2f}",
+                f"{skp-kp:+.2f}"
+            )
+
+            c2.metric(
+                "Ki",
+                f"{ski:.2f}",
+                f"{ski-ki:+.2f}"
+            )
+
+            c3.metric(
+                "Kd",
+                f"{skd:.2f}",
+                f"{skd-kd:+.2f}"
+            )
+
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "項目":[
+                            "最大誤差",
+                            "平均誤差",
+                            "RMSE",
+                            "収束時間",
+                            "ハンチング"
+                        ],
+                        "値":[
+                            result["max_error"],
+                            result["mean_error"],
+                            result["rmse"],
+                            result["settling_time"],
+                            result["hunting_cycles"]
+                        ]
+                    }
                 )
-                
-                # 選択された走行データの詳細
-                selected_run_info = next((r for r in server_runs if r["run_name"] == selected_run_name), None)
-                if selected_run_info:
-                    st.info(
-                        f"📁 フォルダ名: `{selected_run_info['run_name']}`\n\n"
-                        f"📷 画像数: **{selected_run_info['image_count']}** 枚\n\n"
-                        f"🎬 動画ステータス: {'生成済み' if selected_run_info['has_video'] else '未生成'}"
-                    )
-                    
-                    # 削除ボタン
-                    if st.button("🗑️ この走行データをサーバーから削除", use_container_width=True):
-                        res = delete_run_on_server(api_url, selected_run_name)
-                        if res:
-                            st.success(f"{selected_run_name} を削除しました。")
-                            st.rerun()
-            
-            st.markdown("---")
-            st.write("### 新しい走行データをサーバーにアップロード")
-            uploaded_server_zip = st.file_uploader(
-                "走行画像のZIPファイルをアップロード",
-                type=["zip"],
-                key="server_zip_uploader"
             )
-            server_run_name = st.text_input("走行名 (省略時は自動生成)", placeholder="run_experiment_1", key="server_run_name")
-            
-            if st.button("🚀 サーバーにアップロードして展開", use_container_width=True):
-                if uploaded_server_zip:
-                    with st.spinner("サーバーに送信中..."):
-                        zip_bytes = uploaded_server_zip.read()
-                        res = upload_zip_to_server(api_url, zip_bytes, server_run_name)
-                        if res:
-                            st.success(f"アップロード成功！ 走行名: {res['run_name']} (画像数: {res['image_count']}枚)")
-                            st.rerun()
-                else:
-                    st.warning("ZIPファイルを選択してください。")
-                    
-        with col2:
-            st.write("### 動画生成と再生")
-            if server_runs and 'selected_run_info' in locals() and selected_run_info:
-                fps = st.slider("フレームレート (FPS)", min_value=1, max_value=60, value=10, step=1, key="server_fps")
-                
-                generate_btn = st.button("🎬 動画を生成する", type="primary", use_container_width=True, key="server_generate_btn")
-                
-                if generate_btn:
-                    with st.spinner("サーバーで動画を生成中..."):
-                        res = generate_video_on_server(api_url, selected_run_info["run_name"], fps)
-                        if res:
-                            st.success("動画の生成が完了しました！")
-                            # 状態を更新するために再読み込み
-                            st.rerun()
-                
-                if selected_run_info["has_video"]:
-                    st.write("#### 🎥 生成された動画の再生")
-                    video_url = f"{api_url}/video/runs/{selected_run_info['run_name']}/video"
-                    st.video(video_url)
-                    
-                    # ダウンロードボタン用にファイルをダウンロード
-                    try:
-                        with st.spinner("ダウンロード用データを準備中..."):
-                            video_resp = requests.get(video_url, timeout=10.0)
-                            if video_resp.status_code == 200:
-                                st.download_button(
-                                    label="📥 動画をダウンロード",
-                                    data=video_resp.content,
-                                    file_name=f"{selected_run_info['run_name']}_video.mp4",
-                                    mime="video/mp4",
-                                    use_container_width=True
-                                )
-                            else:
-                                st.error("動画データの取得に失敗しました。")
-                    except Exception as e:
-                        st.error(f"ダウンロード準備エラー: {e}")
-            else:
-                st.info("走行データを選択すると、動画の生成・再生が行えます。")
+
+            st.subheader("位置応答")
+
+            fig_pos = go.Figure()
+
+            fig_pos.add_trace(
+                go.Scatter(
+                    x=sec["time"],
+                    y=sec["currentVal"],
+                    name="CurrentVal"
+                )
+            )
+
+            fig_pos.add_trace(
+                go.Scatter(
+                    x=sec["time"],
+                    y=[target] * len(sec),
+                    name="Target",
+                    line=dict(dash="dash")
+                )
+            )
+
+            fig_pos.update_layout(
+                xaxis_title="Time",
+                yaxis_title="Position",
+                hovermode="x unified"
+            )
+
+            st.plotly_chart(
+                fig_pos,
+                use_container_width=True
+            )
+
+            st.subheader("誤差波形")
+
+            error = target - sec["currentVal"]
+
+            fig_err = go.Figure()
+
+            fig_err.add_trace(
+                go.Scatter(
+                    x=sec["time"],
+                    y=error,
+                    name="Error"
+                )
+            )
+
+            fig_err.add_hline(
+                y=0,
+                line_dash="dash"
+            )
+
+            fig_err.update_layout(
+                xaxis_title="Time",
+                yaxis_title="Error",
+                hovermode="x unified"
+            )
+
+            st.plotly_chart(
+                fig_err,
+                use_container_width=True
+            )
+
+            st.subheader("アドバイス")
+
+            for a in create_position_advice(result):
+                st.write("- " + a)
