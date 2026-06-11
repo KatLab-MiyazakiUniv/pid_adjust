@@ -79,17 +79,6 @@ if "kd_r" not in st.session_state:
     st.session_state["kd_r"] = 0.00
 if "loaded_run_key" not in st.session_state:
     st.session_state["loaded_run_key"] = None
-if "position_target" not in st.session_state:
-    st.session_state["position_target"] = 50.0
-
-if "kp_pos" not in st.session_state:
-    st.session_state["kp_pos"] = 1.00
-
-if "ki_pos" not in st.session_state:
-    st.session_state["ki_pos"] = 0.00
-
-if "kd_pos" not in st.session_state:
-    st.session_state["kd_pos"] = 0.00
 
 st.sidebar.header("データソース設定")
 data_source = st.sidebar.radio(
@@ -147,12 +136,6 @@ speed_target = st.sidebar.number_input(
     step=50.0
 )
 
-position_target = st.sidebar.number_input(
-    "位置目標値",
-    key="position_target",
-    step=1.0
-)
-
 st.sidebar.markdown("---")
 
 st.sidebar.subheader("左モーター")
@@ -167,30 +150,6 @@ kp_r = st.sidebar.number_input("Kp (右)", key="kp_r", step=0.1, format="%.2f")
 ki_r = st.sidebar.number_input("Ki (右)", key="ki_r", step=0.05, format="%.2f")
 kd_r = st.sidebar.number_input("Kd (右)", key="kd_r", step=0.05, format="%.2f")
 
-st.sidebar.markdown("---")
-
-st.sidebar.subheader("位置PID")
-
-kp_pos = st.sidebar.number_input(
-    "Kp (位置)",
-    key="kp_pos",
-    step=0.1,
-    format="%.2f"
-)
-
-ki_pos = st.sidebar.number_input(
-    "Ki (位置)",
-    key="ki_pos",
-    step=0.05,
-    format="%.2f"
-)
-
-kd_pos = st.sidebar.number_input(
-    "Kd (位置)",
-    key="kd_pos",
-    step=0.05,
-    format="%.2f"
-)
 
 def analyze_wave(time, speed, power, target):
     # 入力が十分でない場合は解析しない
@@ -371,6 +330,37 @@ def analyze_position(time, current_val, target):
         "overshoot": overshoot
     }
 
+def split_position_sections(df):
+
+    columns = [
+        "target",
+        "kp",
+        "ki",
+        "kd"
+    ]
+
+    for col in columns:
+        if col not in df.columns:
+            df[col] = 0
+
+    df[columns] = df[columns].fillna(0)
+
+    mask = (
+        df["target"].ne(df["target"].shift())
+        | df["kp"].ne(df["kp"].shift())
+        | df["ki"].ne(df["ki"].shift())
+        | df["kd"].ne(df["kd"].shift())
+    )
+
+    df["section"] = mask.cumsum()
+
+    return [
+        sec
+        for _,
+        sec
+        in df.groupby("section")
+    ]
+
 def calculate_position_score(result):
     score = 100.0
 
@@ -413,6 +403,40 @@ def suggest_position_gain(
         round(new_ki, 2),
         round(new_kd, 2)
     )
+
+def create_position_advice(result):
+
+    advice = []
+
+    if result["mean_error"] > 3:
+        advice.append(
+            "平均誤差が大きいためKi増加を推奨"
+        )
+
+    if (
+        result["settling_time"] is not None
+        and result["settling_time"] > 500
+    ):
+        advice.append(
+            "収束が遅いためKp増加を推奨"
+        )
+
+    if result["hunting_cycles"] >= 5:
+        advice.append(
+            "ハンチングが発生しているためKd増加を推奨"
+        )
+
+    if result["overshoot"] > 10:
+        advice.append(
+            "オーバーシュートが大きいためKd増加またはKp減少を推奨"
+        )
+
+    if not advice:
+        advice.append(
+            "位置制御は良好です"
+        )
+
+    return advice
 
 
 # タブを作成
@@ -711,135 +735,167 @@ with tab_speed:
 
 with tab_position:
 
-    st.header("位置PID解析")
-
     if df is None:
         st.info("CSVを読み込んでください")
+        st.stop()
 
-    elif "currentVal" not in df.columns:
-        st.error("currentVal列がありません")
+    sections = split_position_sections(df)
 
-    else:
+    tab_names = []
 
-        position_result = analyze_position(
-            df["time"].values,
-            df["currentVal"].values,
-            position_target
+    for idx, sec in enumerate(sections):
+
+        target = sec["target"].iloc[0]
+        kp = sec["kp"].iloc[0]
+
+        tab_names.append(
+            f"S{idx+1}"
         )
 
-        score = calculate_position_score(
-            position_result
-        )
+    section_tabs = st.tabs(tab_names)
 
-        st.metric(
-            "位置制御スコア",
-            f"{score:.1f}"
-        )
+    for idx, sec in enumerate(sections):
 
-        metrics = pd.DataFrame({
-            "項目":[
-                "最大偏差",
-                "平均偏差",
-                "RMSE",
-                "収束時間",
-                "ハンチング回数",
-                "オーバーシュート"
-            ],
-            "値":[
-                position_result["max_error"],
-                position_result["mean_error"],
-                position_result["rmse"],
-                position_result["settling_time"],
-                position_result["hunting_cycles"],
-                position_result["overshoot"]
-            ]
-        })
+        with section_tabs[idx]:
 
-        st.dataframe(
-            metrics,
-            use_container_width=True
-        )
+            target = sec["target"].iloc[0]
 
-        st.subheader("位置波形")
-
-        fig_pos = go.Figure()
-
-        fig_pos.add_trace(
-            go.Scatter(
-                x=df["time"],
-                y=df["currentVal"],
-                name="Current Position"
+            result = analyze_position(
+                sec["time"].values,
+                sec["currentVal"].values,
+                target
             )
-        )
 
-        fig_pos.add_hline(
-            y=position_target,
-            line_dash="dash",
-            line_color="red",
-            annotation_text="Target"
-        )
-
-        st.plotly_chart(
-            fig_pos,
-            use_container_width=True
-        )
-
-        st.subheader("位置誤差")
-
-        error = position_target - df["currentVal"]
-
-        fig_err = go.Figure()
-
-        fig_err.add_trace(
-            go.Scatter(
-                x=df["time"],
-                y=error,
-                name="Error"
+            score = calculate_position_score(
+                result
             )
-        )
 
-        fig_err.add_hline(
-            y=0,
-            line_dash="dash"
-        )
+            kp = float(sec["kp"].iloc[0])
+            ki = float(sec["ki"].iloc[0])
+            kd = float(sec["kd"].iloc[0])
 
-        st.plotly_chart(
-            fig_err,
-            use_container_width=True
-        )
+            skp, ski, skd = suggest_position_gain(
+                result,
+                kp,
+                ki,
+                kd
+            )
 
-        pkp, pki, pkd = suggest_position_gain(
-            position_result,
-            kp_pos,
-            ki_pos,
-            kd_pos
-        )
+            st.metric(
+                "スコア",
+                f"{score:.1f}"
+            )
 
-        st.subheader("推奨ゲイン")
+            st.info(
+                f"目標値: {target} | P={kp:.2f} I={ki:.2f} D={kd:.2f}"
+            )
 
-        col1, col2, col3 = st.columns(3)
+            st.subheader("推奨ゲイン")
 
-        col1.metric("Kp", pkp)
-        col2.metric("Ki", pki)
-        col3.metric("Kd", pkd)
+            c1, c2, c3 = st.columns(3)
 
-        advice = []
+            c1.metric(
+                "Kp",
+                f"{skp:.2f}",
+                f"{skp-kp:+.2f}"
+            )
 
-        if position_result["mean_error"] > 3:
-            advice.append("定常偏差あり → Ki増加")
+            c2.metric(
+                "Ki",
+                f"{ski:.2f}",
+                f"{ski-ki:+.2f}"
+            )
 
-        if position_result["settling_time"] is not None:
-            if position_result["settling_time"] > 500:
-                advice.append("収束が遅い → Kp増加")
+            c3.metric(
+                "Kd",
+                f"{skd:.2f}",
+                f"{skd-kd:+.2f}"
+            )
 
-        if position_result["hunting_cycles"] >= 5:
-            advice.append("振動が多い → Kd増加")
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "項目":[
+                            "最大誤差",
+                            "平均誤差",
+                            "RMSE",
+                            "収束時間",
+                            "ハンチング"
+                        ],
+                        "値":[
+                            result["max_error"],
+                            result["mean_error"],
+                            result["rmse"],
+                            result["settling_time"],
+                            result["hunting_cycles"]
+                        ]
+                    }
+                )
+            )
 
-        if position_result["overshoot"] > 10:
-            advice.append("行き過ぎあり → Kd増加またはKp低減")
+            st.subheader("位置応答")
 
-        if not advice:
-            advice.append("位置制御は良好です")
+            fig_pos = go.Figure()
 
-        for a in advice:
-            st.write("- " + a)
+            fig_pos.add_trace(
+                go.Scatter(
+                    x=sec["time"],
+                    y=sec["currentVal"],
+                    name="CurrentVal"
+                )
+            )
+
+            fig_pos.add_trace(
+                go.Scatter(
+                    x=sec["time"],
+                    y=[target] * len(sec),
+                    name="Target",
+                    line=dict(dash="dash")
+                )
+            )
+
+            fig_pos.update_layout(
+                xaxis_title="Time",
+                yaxis_title="Position",
+                hovermode="x unified"
+            )
+
+            st.plotly_chart(
+                fig_pos,
+                use_container_width=True
+            )
+
+            st.subheader("誤差波形")
+
+            error = target - sec["currentVal"]
+
+            fig_err = go.Figure()
+
+            fig_err.add_trace(
+                go.Scatter(
+                    x=sec["time"],
+                    y=error,
+                    name="Error"
+                )
+            )
+
+            fig_err.add_hline(
+                y=0,
+                line_dash="dash"
+            )
+
+            fig_err.update_layout(
+                xaxis_title="Time",
+                yaxis_title="Error",
+                hovermode="x unified"
+            )
+
+            st.plotly_chart(
+                fig_err,
+                use_container_width=True
+            )
+
+            st.subheader("アドバイス")
+
+            for a in create_position_advice(result):
+                st.write("- " + a)

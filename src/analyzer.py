@@ -212,10 +212,57 @@ def suggest_position_gain(
         round(new_kd, 2)
     )
 
+def split_position_sections(df):
+
+    columns = [
+        "target",
+        "kp",
+        "ki",
+        "kd"
+    ]
+
+    for col in columns:
+        if col not in df.columns:
+            df[col] = 0
+
+    df[columns] = df[columns].fillna(0)
+
+    change_mask = (
+        df["target"].ne(df["target"].shift())
+        | df["kp"].ne(df["kp"].shift())
+        | df["ki"].ne(df["ki"].shift())
+        | df["kd"].ne(df["kd"].shift())
+    )
+
+    df["section"] = change_mask.cumsum()
+
+    return [
+        section_df
+        for _,
+        section_df
+        in df.groupby("section")
+    ]
+
 def analyze_csv(csv_data, speed_target, position_target, kp_l, ki_l, kd_l, kp_r, ki_r, kd_r):
     """CSVデータを解析して結果を返す"""
     df = pd.read_csv(csv_data)
-    
+    df = df.fillna(0)
+    position_columns = [
+        "target",
+        "kp",
+        "ki",
+        "kd"
+    ]
+
+    for col in position_columns:
+        if col not in df.columns:
+            df[col] = 0
+
+    df[position_columns] = (
+        df[position_columns]
+        .fillna(0)
+    )
+
     required_cols = [
     "time",
     "leftSpeed",
@@ -223,7 +270,7 @@ def analyze_csv(csv_data, speed_target, position_target, kp_l, ki_l, kd_l, kp_r,
     "leftPower",
     "rightPower",
     "currentVal"
-]
+    ]
     if not all(c in df.columns for c in required_cols):
         raise ValueError(f"必要列: {required_cols}")
     
@@ -265,15 +312,61 @@ def analyze_csv(csv_data, speed_target, position_target, kp_l, ki_l, kd_l, kp_r,
     regression_a = ar_Num / ar_Den if ar_Den != 0 else 0
     regression_b = regression_y_ave - regression_a * regression_x_ave
 
-    if "currentVal" in df.columns:
-        position_result = analyze_position(
-            df["time"].values,
-            df["currentVal"].values,
-            position_target
+    position_sections = []
+
+    sections = split_position_sections(df)
+
+    for idx, section_df in enumerate(sections):
+
+        target = float(
+            section_df["target"].iloc[0]
         )
 
-    print("position_result =", position_result)
-    print("position_result before return =", position_result)
+        kp = float(
+            section_df["kp"].iloc[0]
+        )
+
+        ki = float(
+            section_df["ki"].iloc[0]
+        )
+
+        kd = float(
+            section_df["kd"].iloc[0]
+        )
+
+        result = analyze_position(
+            section_df["time"].values,
+            section_df["currentVal"].values,
+            target
+        )
+
+        score = max(
+            0,
+            100
+            - result["rmse"] * 2
+            - result["max_error"] * 0.5
+            - result["hunting_cycles"] * 3
+        )
+
+        skp, ski, skd = suggest_position_gain(
+            result,
+            kp,
+            ki,
+            kd
+        )
+
+        position_sections.append({
+            "section_id": idx + 1,
+            "target": target,
+            "kp": kp,
+            "ki": ki,
+            "kd": kd,
+            "score": score,
+            "analysis": result,
+            "suggested_kp": skp,
+            "suggested_ki": ski,
+            "suggested_kd": skd
+        })
 
     return {
         "timestamp": datetime.now().isoformat(),
@@ -320,16 +413,5 @@ def analyze_csv(csv_data, speed_target, position_target, kp_l, ki_l, kd_l, kp_r,
             "regression_a": float(regression_a),
             "regression_b": float(regression_b)
         },
-        "position": {
-            "max_error": float(position_result["max_error"]),
-            "mean_error": float(position_result["mean_error"]),
-            "rmse": float(position_result["rmse"]),
-            "settling_time":
-                float(position_result["settling_time"])
-                if position_result["settling_time"] is not None
-                else None,
-            "overshoot": float(position_result["overshoot"]),
-            "hunting_cycles":
-                int(position_result["hunting_cycles"])
-        }
+        "position_sections": position_sections
     }
