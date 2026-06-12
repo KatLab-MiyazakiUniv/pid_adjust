@@ -226,15 +226,15 @@ def generate_dashboard_html(results_list=None):
                     </div>
                     <div class="metric">
                         <span class="metric-label">推奨 Kp</span>
-                        <span class="metric-value">{left_motor["suggested_kp"]:.2f}</span>
+                        <span class="metric-value">{left_motor["suggested_kp"]:.5f}</span>
                     </div>
                     <div class="metric">
                         <span class="metric-label">推奨 Ki</span>
-                        <span class="metric-value">{left_motor["suggested_ki"]:.2f}</span>
+                        <span class="metric-value">{left_motor["suggested_ki"]:.5f}</span>
                     </div>
                     <div class="metric">
                         <span class="metric-label">推奨 Kd</span>
-                        <span class="metric-value">{left_motor["suggested_kd"]:.2f}</span>
+                        <span class="metric-value">{left_motor["suggested_kd"]:.5f}</span>
                     </div>
                     <div class="advice">
                         <strong>アドバイス:</strong><br>
@@ -263,15 +263,15 @@ def generate_dashboard_html(results_list=None):
                     </div>
                     <div class="metric">
                         <span class="metric-label">推奨 Kp</span>
-                        <span class="metric-value">{right_motor["suggested_kp"]:.2f}</span>
+                        <span class="metric-value">{right_motor["suggested_kp"]:.5f}</span>
                     </div>
                     <div class="metric">
                         <span class="metric-label">推奨 Ki</span>
-                        <span class="metric-value">{right_motor["suggested_ki"]:.2f}</span>
+                        <span class="metric-value">{right_motor["suggested_ki"]:.5f}</span>
                     </div>
                     <div class="metric">
                         <span class="metric-label">推奨 Kd</span>
-                        <span class="metric-value">{right_motor["suggested_kd"]:.2f}</span>
+                        <span class="metric-value">{right_motor["suggested_kd"]:.5f}</span>
                     </div>
                     <div class="advice">
                         <strong>アドバイス:</strong><br>
@@ -490,4 +490,15 @@ async def get_result_json(timestamp_key: str):
         )
     
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    import argparse
+    
+    parser = argparse.ArgumentParser(description="モーター調整補助APIサーバー")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("PORT", 8000)),
+        help="サーバーが待機するポート番号（デフォルト: 8000）"
+    )
+    args = parser.parse_args()
+    
+    uvicorn.run(app, host="0.0.0.0", port=args.port)

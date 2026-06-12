@@ -151,9 +151,9 @@ def suggest_gain(result, kp, ki, kd, target):
         new_kp *= 1.10
 
     return (
-        round(new_kp, 2),
-        round(new_ki, 2),
-        round(new_kd, 2)
+        round(new_kp, 5),
+        round(new_ki, 5),
+        round(new_kd, 5)
     )
 
 def create_advice(result, target):
@@ -207,9 +207,9 @@ def suggest_position_gain(
         new_kp *= 0.95
 
     return (
-        round(new_kp, 2),
-        round(new_ki, 2),
-        round(new_kd, 2)
+        round(new_kp, 5),
+        round(new_ki, 5),
+        round(new_kd, 5)
     )
 
 def split_position_sections(df):

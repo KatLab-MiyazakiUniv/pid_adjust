@@ -86,7 +86,7 @@ data_source = st.sidebar.radio(
     ["ローカルCSVファイルをアップロード", "サーバーと同期（最新データ）"]
 )
 
-api_url = "http://localhost:8000"
+api_url = "http://localhost:8001"
 results = None
 run_options = {}
 
@@ -116,9 +116,10 @@ if data_source == "サーバーと同期（最新データ）":
         if selected_display:
             selected_run = run_options[selected_display]
             selected_key = selected_run["timestamp_key"]
+            st.session_state["loaded_run_key"] = selected_key
 
-            if st.session_state["loaded_run_key"] != selected_key:
-                st.session_state["loaded_run_key"] = selected_key
+            # ボタンを押したときのみサイドバーの値を同期データのもので上書きする
+            if st.sidebar.button("選択中データのパラメータを反映"):
                 st.session_state["speed_target"] = float(selected_run["speed_target"])
                 st.session_state["kp_l"] = float(selected_run["kp_l"])
                 st.session_state["ki_l"] = float(selected_run["ki_l"])
@@ -126,6 +127,7 @@ if data_source == "サーバーと同期（最新データ）":
                 st.session_state["kp_r"] = float(selected_run["kp_r"])
                 st.session_state["ki_r"] = float(selected_run["ki_r"])
                 st.session_state["kd_r"] = float(selected_run["kd_r"])
+                st.rerun()
 
 st.sidebar.markdown("---")
 st.sidebar.header("現在の制御パラメータ")
@@ -139,16 +141,16 @@ speed_target = st.sidebar.number_input(
 st.sidebar.markdown("---")
 
 st.sidebar.subheader("左モーター")
-kp_l = st.sidebar.number_input("Kp (左)", key="kp_l", step=0.1, format="%.2f")
-ki_l = st.sidebar.number_input("Ki (左)", key="ki_l", step=0.05, format="%.2f")
-kd_l = st.sidebar.number_input("Kd (左)", key="kd_l", step=0.05, format="%.2f")
+kp_l = st.sidebar.number_input("Kp (左)", key="kp_l", step=0.001, format="%.5f")
+ki_l = st.sidebar.number_input("Ki (左)", key="ki_l", step=0.0005, format="%.5f")
+kd_l = st.sidebar.number_input("Kd (左)", key="kd_l", step=0.0005, format="%.5f")
 
 st.sidebar.markdown("---")
 
 st.sidebar.subheader("右モーター")
-kp_r = st.sidebar.number_input("Kp (右)", key="kp_r", step=0.1, format="%.2f")
-ki_r = st.sidebar.number_input("Ki (右)", key="ki_r", step=0.05, format="%.2f")
-kd_r = st.sidebar.number_input("Kd (右)", key="kd_r", step=0.05, format="%.2f")
+kp_r = st.sidebar.number_input("Kp (右)", key="kp_r", step=0.001, format="%.5f")
+ki_r = st.sidebar.number_input("Ki (右)", key="ki_r", step=0.0005, format="%.5f")
+kd_r = st.sidebar.number_input("Kd (右)", key="kd_r", step=0.0005, format="%.5f")
 
 
 def analyze_wave(time, speed, power, target):
@@ -248,9 +250,9 @@ def suggest_gain(result, kp, ki, kd, target):
         new_kp *= 1.10
 
     return (
-        round(new_kp, 2),
-        round(new_ki, 2),
-        round(new_kd, 2)
+        round(new_kp, 5),
+        round(new_ki, 5),
+        round(new_kd, 5)
     )
 
 def create_advice(result, target):
@@ -399,9 +401,9 @@ def suggest_position_gain(
         new_kp *= 0.95
 
     return (
-        round(new_kp, 2),
-        round(new_ki, 2),
-        round(new_kd, 2)
+        round(new_kp, 5),
+        round(new_ki, 5),
+        round(new_kd, 5)
     )
 
 def create_position_advice(result):
@@ -787,7 +789,7 @@ with tab_position:
             )
 
             st.info(
-                f"目標値: {target} | P={kp:.2f} I={ki:.2f} D={kd:.2f}"
+                f"目標値: {target} | P={kp:.5f} I={ki:.5f} D={kd:.5f}"
             )
 
             st.subheader("推奨ゲイン")
@@ -796,20 +798,20 @@ with tab_position:
 
             c1.metric(
                 "Kp",
-                f"{skp:.2f}",
-                f"{skp-kp:+.2f}"
+                f"{skp:.5f}",
+                f"{skp-kp:+.5f}"
             )
 
             c2.metric(
                 "Ki",
-                f"{ski:.2f}",
-                f"{ski-ki:+.2f}"
+                f"{ski:.5f}",
+                f"{ski-ki:+.5f}"
             )
 
             c3.metric(
                 "Kd",
-                f"{skd:.2f}",
-                f"{skd-kd:+.2f}"
+                f"{skd:.5f}",
+                f"{skd-kd:+.5f}"
             )
 
             st.dataframe(
