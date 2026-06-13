@@ -3,3 +3,4 @@ image_runs/
 __pycache__/
 *.pyc
 .streamlit/
+sidebar_state.json
