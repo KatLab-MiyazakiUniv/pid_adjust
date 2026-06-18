@@ -2,13 +2,36 @@ import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-import numpy as np
 import os
 import json
 from datetime import datetime
-from scipy.signal import find_peaks
 import requests
 import io
+
+try:
+    from .analyzer import (
+        analyze_position,
+        analyze_wave,
+        calculate_position_score,
+        calculate_score,
+        create_advice,
+        create_position_advice,
+        split_position_sections,
+        suggest_gain,
+        suggest_position_gain,
+    )
+except ImportError:
+    from analyzer import (
+        analyze_position,
+        analyze_wave,
+        calculate_position_score,
+        calculate_score,
+        create_advice,
+        create_position_advice,
+        split_position_sections,
+        suggest_gain,
+        suggest_position_gain,
+    )
 
 
 # このファイルは Streamlit の画面を作るメインアプリ。
@@ -42,34 +65,6 @@ def fetch_result_csv(api_url, timestamp_key):
     except Exception:
         pass
     return None
-
-
-
-def detect_hunting(speed, target):
-    """波形が上下に振動している回数を数える。"""
-    speed = np.array(speed)
-    # 入力を中心化して上下振動成分を抽出しやすくする
-    centered = speed - np.mean(speed)
-
-    # 正方向のピーク（速度上昇時の山）を検出
-    peaks, _ = find_peaks(
-        centered,
-        prominence=target * 0.01
-    )
-
-    # 負方向のピーク（速度下降時の谷）を検出
-    valleys, _ = find_peaks(
-        -centered,
-        prominence=target * 0.01
-    )
-
-    cycle_count = min(len(peaks), len(valleys))
-
-    return {
-        "peaks": len(peaks),
-        "valleys": len(valleys),
-        "cycles": cycle_count
-    }
 
 st.set_page_config(page_title="総合調整補助ツール", layout="wide")
 
@@ -304,321 +299,6 @@ kd_r = st.sidebar.number_input(
 )
 
 
-def analyze_wave(time, speed, power, target):
-    """速度波形を解析し、スコア計算に使う指標を返す。"""
-    # 入力が十分でない場合は解析しない
-    if len(speed) < 10:
-        return None
-
-    # 末尾70%を安定領域とみなして解析する
-    stable_start = int(len(speed) * 0.7)
-    stable_speed = speed[stable_start:]
-
-    # 安定領域のハンチング（周期的な上下振動）を検出
-    hunting = detect_hunting(stable_speed, target)
-    stable_power = power[stable_start:]
-
-    # 解析対象全体の最大値
-    max_speed = np.max(speed)
-
-    # 99パーセンタイルを使って極端なピーク影響を抑えたオーバーシュート評価
-    overshoot = max(
-        0,
-        (np.percentile(speed, 99) - target) / target * 100
-    )
-
-    # 安定領域の平均値との差分で定常偏差を算出
-    steady_error = target - np.mean(stable_speed)
-
-    # 安定領域の揺らぎ量を標準偏差で評価
-    stable_std = np.std(stable_speed)
-
-    reached = np.where(speed >= target * 0.8)[0]
-
-    # 目標値の80%に到達した最初の時刻を立ち上がり時間にする。
-    rise_time = (
-        float(time[reached[0]])
-        if len(reached) > 0
-        else None
-    )
-
-    # 出力が±95%以上に張り付いている割合。
-    saturation_ratio = np.mean(np.abs(power) >= 95) * 100
-
-    return {
-        "max_speed": max_speed,
-        "overshoot": overshoot,
-        "steady_error": steady_error,
-        "stable_std": stable_std,
-        "rise_time": rise_time,
-        "saturation_ratio": saturation_ratio,
-        "stable_power": np.mean(stable_power),
-        "hunting_cycles": hunting["cycles"]
-    }
-
-def calculate_score(result, target):
-    """速度解析結果を0〜100点に変換する。"""
-    score = 100.0
-
-    # オーバーシュートが大きいほど減点
-    score -= result["overshoot"] * 1.5
-
-    # 定常偏差、揺らぎ、飽和の影響を正規化して減点
-    score -= abs(result["steady_error"]) / target * 100
-    score -= result["stable_std"] / target * 100
-    score -= result["saturation_ratio"] * 0.1
-
-    # ハンチングサイクルが多い場合は追従性が悪いとみなして減点
-    if result["hunting_cycles"] >= 5:
-        score -= 5
-
-    # スコアを0〜100にクランプ
-    return max(0, min(100, score))
-
-
-def suggest_gain(result, kp, ki, kd, target):
-    """速度解析結果から次に試すPIDゲインを提案する。"""
-    # 今のゲインを元に提案値を計算
-    new_kp = kp
-    new_ki = ki
-    new_kd = kd
-
-    # 定常偏差が大きければ積分ゲインを追加
-    if abs(result["steady_error"]) > target * 0.03:
-        new_ki += 0.05
-
-    # オーバーシュートが大きい場合は微分を強め、比例を抑える
-    if result["overshoot"] > 10:
-        new_kd += 0.05
-        new_kp *= 0.95
-
-    # 変動が大きい場合も微分強化と比例抑制
-    if result["stable_std"] > target * 0.05:
-        new_kd += 0.05
-        new_kp *= 0.95
-
-    # ハンチング周期が多い場合は追従性改善のため微分を強化
-    if result["hunting_cycles"] >= 5:
-        new_kd += 0.05
-        new_kp *= 0.95
-
-    # 立ち上がりが遅いなら比例ゲインを増加
-    if result["rise_time"] is not None and result["rise_time"] > 0.4:
-        new_kp *= 1.10
-
-    return (
-        round(new_kp, 5),
-        round(new_ki, 5),
-        round(new_kd, 5)
-    )
-
-
-def create_advice(result, target):
-    """速度解析結果を画面表示用の短いアドバイス文に変換する。"""
-    advice = []
-
-    if result["saturation_ratio"] > 80:
-        advice.append("Powerが飽和しています。ハードウェア限界の可能性があります。")
-
-    if result["overshoot"] > 10:
-        advice.append("オーバーシュート大 → Kd増加またはKp減少を推奨")
-
-    if abs(result["steady_error"]) > target * 0.03:
-        advice.append("定常偏差あり → Ki増加を推奨")
-
-    if result["stable_std"] > target * 0.05:
-        advice.append("ハンチング傾向 → Kd増加またはKp低減を推奨")
-
-    if result["hunting_cycles"] >= 5:
-        advice.append("ハンチング周期が多い → Kd増加またはKp減少を検討してください")
-
-    # どの指標にも該当しない場合は良好判定を出力
-    if not advice:
-        advice.append("追従性は良好です")
-
-    return advice
-
-
-def analyze_position(time, current_val, target):
-    """位置制御の現在値と目標値から、誤差や収束時間を計算する。"""
-    current_val = np.array(current_val)
-
-    # 誤差は「目標 - 現在値」。0に近いほどよく追従している。
-    error = target - current_val
-
-    # 最大誤差と平均誤差は、制御のズレ量を直感的に見るための指標。
-    max_error = np.max(np.abs(error))
-    mean_error = np.mean(np.abs(error))
-
-    # RMSEは大きな誤差を強めに評価する指標。
-    rmse = np.sqrt(
-        np.mean(error ** 2)
-    )
-
-    # ハンチング検出
-    hunting = detect_hunting(
-        error,
-        max(1, np.std(error))
-    )
-
-    # 収束時間
-    tolerance = max(3, target * 0.03)
-
-    settling_time = None
-
-    for i in range(len(error)):
-        remain = np.abs(error[i:])
-
-        if np.all(remain <= tolerance):
-            settling_time = float(time[i])
-            break
-
-    # オーバーシュート
-    overshoot = 0
-
-    crossed = np.where(
-        np.sign(error[:-1]) != np.sign(error[1:])
-    )[0]
-
-    if len(crossed) > 0:
-        idx = crossed[0]
-
-        overshoot = np.max(
-            np.abs(error[idx:])
-        )
-
-    return {
-        "max_error": max_error,
-        "mean_error": mean_error,
-        "rmse": rmse,
-        "settling_time": settling_time,
-        "hunting_cycles": hunting["cycles"],
-        "overshoot": overshoot
-    }
-
-
-def split_position_sections(df):
-    """位置制御データを、設定値が変わった区間ごとに分ける。"""
-
-    columns = [
-        "target",
-        "kp",
-        "ki",
-        "kd"
-    ]
-
-    for col in columns:
-        if col not in df.columns:
-            # 古いCSVなどで列がない場合も、位置タブを落とさないため0で補う。
-            df[col] = 0
-
-    df[columns] = df[columns].fillna(0)
-
-    # 前の行と比べて、target/kp/ki/kd のどれかが変わった場所を区間の境目にする。
-    mask = (
-        df["target"].ne(df["target"].shift())
-        | df["kp"].ne(df["kp"].shift())
-        | df["ki"].ne(df["ki"].shift())
-        | df["kd"].ne(df["kd"].shift())
-    )
-
-    # Trueの累積和を取ることで、同じ設定が続く範囲に同じ番号が付く。
-    df["section"] = mask.cumsum()
-
-    return [
-        sec
-        for _,
-        sec
-        in df.groupby("section")
-    ]
-
-
-def calculate_position_score(result):
-    """位置制御の解析結果を0〜100点に変換する。"""
-    score = 100.0
-
-    # 誤差・最大誤差・ハンチングが大きいほど減点する。
-    score -= result["rmse"] * 2
-    score -= result["max_error"] * 0.5
-    score -= result["hunting_cycles"] * 3
-
-    if result["settling_time"] is not None:
-        score -= result["settling_time"] * 0.01
-
-    return max(0, min(100, score))
-
-
-def suggest_position_gain(
-    result,
-    kp,
-    ki,
-    kd
-):
-    """位置制御の解析結果から次に試すPIDゲインを提案する。"""
-    new_kp = kp
-    new_ki = ki
-    new_kd = kd
-
-    if result["mean_error"] > 3:
-        new_ki += 0.05
-
-    if result["settling_time"] is not None:
-        if result["settling_time"] > 500:
-            new_kp *= 1.10
-
-    if result["hunting_cycles"] >= 5:
-        new_kd += 0.05
-        new_kp *= 0.95
-
-    if result["overshoot"] > 10:
-        new_kd += 0.05
-        new_kp *= 0.95
-
-    return (
-        round(new_kp, 5),
-        round(new_ki, 5),
-        round(new_kd, 5)
-    )
-
-
-def create_position_advice(result):
-    """位置制御の解析結果を画面表示用のアドバイス文に変換する。"""
-
-    advice = []
-
-    if result["mean_error"] > 3:
-        advice.append(
-            "平均誤差が大きいためKi増加を推奨"
-        )
-
-    if (
-        result["settling_time"] is not None
-        and result["settling_time"] > 500
-    ):
-        advice.append(
-            "収束が遅いためKp増加を推奨"
-        )
-
-    if result["hunting_cycles"] >= 5:
-        advice.append(
-            "ハンチングが発生しているためKd増加を推奨"
-        )
-
-    if result["overshoot"] > 10:
-        advice.append(
-            "オーバーシュートが大きいためKd増加またはKp減少を推奨"
-        )
-
-    if not advice:
-        advice.append(
-            "位置制御は良好です"
-        )
-
-    return advice
-
-
-# 速度制御と位置制御で画面を分ける。
-# Streamlitのtabsは、返ってきたタブオブジェクトを with で囲むと、その中身が各タブに表示される。
 tab_speed, tab_position = st.tabs(["速度PID調整", "位置PID調整"])
 
 # ========== タブ1: 速度PID解析 ==========

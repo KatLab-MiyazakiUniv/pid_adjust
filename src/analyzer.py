@@ -130,7 +130,7 @@ def analyze_position(time, current_val, target):
     settling_time = None
 
     # 目標値から±3以内に入り続けたら「収束した」とみなす。
-    tolerance = 3
+    tolerance = max(3, target * 0.03)
 
     for i in range(len(error)):
         # i番目以降の全データが許容範囲内なら、そこから先は収束済みと判断する。
@@ -244,6 +244,45 @@ def create_advice(result, target):
 
     if not advice:
         advice.append("追従性は良好です")
+
+    return advice
+
+
+def calculate_position_score(result):
+    """Calculate a 0-100 score for position-control analysis results."""
+    score = 100.0
+
+    score -= result["rmse"] * 2
+    score -= result["max_error"] * 0.5
+    score -= result["hunting_cycles"] * 3
+
+    if result["settling_time"] is not None:
+        score -= result["settling_time"] * 0.01
+
+    return max(0, min(100, score))
+
+
+def create_position_advice(result):
+    """Create display advice for position-control analysis results."""
+    advice = []
+
+    if result["mean_error"] > 3:
+        advice.append("平均誤差が大きいためKi増加を推奨")
+
+    if (
+        result["settling_time"] is not None
+        and result["settling_time"] > 500
+    ):
+        advice.append("収束が遅いためKp増加を推奨")
+
+    if result["hunting_cycles"] >= 5:
+        advice.append("ハンチングが発生しているためKd増加を推奨")
+
+    if result["overshoot"] > 10:
+        advice.append("オーバーシュートが大きいためKd増加またはKp減少を推奨")
+
+    if not advice:
+        advice.append("位置制御は良好です")
 
     return advice
 
@@ -440,14 +479,8 @@ def analyze_csv(csv_data, speed_target, position_target, kp_l, ki_l, kd_l, kp_r,
             target
         )
 
-        # 位置制御のスコア。速度側の calculate_score とは指標が違うため、この場で計算している。
-        score = max(
-            0,
-            100
-            - result["rmse"] * 2
-            - result["max_error"] * 0.5
-            - result["hunting_cycles"] * 3
-        )
+        # 位置制御のスコア。画面側とAPI側で同じ評価式を使う。
+        score = calculate_position_score(result)
 
         skp, ski, skd = suggest_position_gain(
             result,
